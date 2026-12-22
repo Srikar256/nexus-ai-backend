@@ -1,4 +1,5 @@
 import os
+import time
 
 import httpx
 from dotenv import load_dotenv
@@ -32,11 +33,17 @@ if not CF_API_TOKEN:
 
 app = FastAPI(title="Nexus AI Semantic Search")
 
+ALLOWED_ORIGINS = [
+    "https://nexus-ai-frontend-lac.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -66,6 +73,33 @@ print(f"Cloudflare Workers AI model configured: {CF_MODEL}")
 
 
 # --------------------------------------------------
+# In-memory TTL Cache
+# --------------------------------------------------
+
+CACHE_TTL_SECONDS = 600
+CACHE_MAX_SIZE = 100
+search_cache: dict[tuple, tuple[float, dict]] = {}
+
+
+def get_cached_result(cache_key: tuple) -> dict | None:
+    entry = search_cache.get(cache_key)
+    if not entry:
+        return None
+    cached_at, payload = entry
+    if time.time() - cached_at > CACHE_TTL_SECONDS:
+        search_cache.pop(cache_key, None)
+        return None
+    return payload
+
+
+def set_cached_result(cache_key: tuple, payload: dict) -> None:
+    if len(search_cache) >= CACHE_MAX_SIZE:
+        oldest_key = min(search_cache, key=lambda k: search_cache[k][0])
+        search_cache.pop(oldest_key, None)
+    search_cache[cache_key] = (time.time(), payload)
+
+
+# --------------------------------------------------
 # Helpers
 # --------------------------------------------------
 
@@ -85,6 +119,20 @@ def parse_int(value) -> int | None:
 
 
 # --------------------------------------------------
+# Health endpoint
+# --------------------------------------------------
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "index": "semantic-search",
+        "cache_size": len(search_cache),
+    }
+
+
+# --------------------------------------------------
 # Search endpoint
 # --------------------------------------------------
 
@@ -95,20 +143,33 @@ def search_database(
     min_rating: float = 0.0,
     min_year: int = 0,
     sort_by: str = "match",
+    exclude_title: str = "",
 ):
-
-    if not q or not q.strip():
+    clean_query = q.strip()
+    if not clean_query:
         raise HTTPException(status_code=400, detail="Search query cannot be empty.")
 
+    clean_exclude = exclude_title.strip().lower()
+    cache_key = (
+        clean_query.lower(),
+        min_rating,
+        min_year,
+        sort_by,
+        clean_exclude,
+    )
+
+    cached = get_cached_result(cache_key)
+    if cached is not None:
+        print(f"Cache hit for: {clean_query}")
+        return cached
+
     try:
-        # BGE query instruction
         formatted_query = (
-            "Represent this sentence for searching relevant passages: " + q.strip()
+            "Represent this sentence for searching relevant passages: " + clean_query
         )
 
-        print(f"Generating embedding for: {q}")
+        print(f"Generating embedding for: {clean_query}")
 
-        # Generate embedding using Cloudflare Workers AI
         response = httpx.post(
             CF_EMBED_URL,
             headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
@@ -137,7 +198,9 @@ def search_database(
     # --------------------------------------------------
 
     try:
-        has_filters = min_rating > 0 or min_year > 0 or sort_by != "match"
+        has_filters = (
+            min_rating > 0 or min_year > 0 or sort_by != "match" or bool(clean_exclude)
+        )
         result = index.query(
             vector=query_vector,
             top_k=30 if has_filters else 5,
@@ -157,6 +220,11 @@ def search_database(
 
     for match in result.get("matches", []):
         metadata = match.get("metadata", {})
+        title = str(metadata.get("title", "Unknown"))
+
+        if clean_exclude and title.strip().lower() == clean_exclude:
+            continue
+
         raw_year = metadata.get("year", "Unknown")
         raw_rating = metadata.get("rating", "Unknown")
 
@@ -170,7 +238,7 @@ def search_database(
 
         matches.append(
             {
-                "title": metadata.get("title", "Unknown"),
+                "title": title,
                 "description": metadata.get("description", "Unknown"),
                 "genre": metadata.get("genre", "Unknown"),
                 "year": raw_year,
@@ -190,7 +258,10 @@ def search_database(
             reverse=True,
         )
 
-    return {
-        "search_query": q,
+    payload = {
+        "search_query": clean_query,
         "top_matches": matches[:5],
     }
+
+    set_cached_result(cache_key, payload)
+    return payload
