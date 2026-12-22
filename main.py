@@ -59,8 +59,7 @@ print("Connected to Pinecone successfully.")
 
 CF_MODEL = "@cf/baai/bge-small-en-v1.5"
 CF_EMBED_URL = (
-    f"https://api.cloudflare.com/client/v4/accounts/"
-    f"{CF_ACCOUNT_ID}/ai/run/{CF_MODEL}"
+    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{CF_MODEL}"
 )
 
 print(f"Cloudflare Workers AI model configured: {CF_MODEL}")
