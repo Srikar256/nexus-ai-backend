@@ -16,6 +16,7 @@ load_dotenv()
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.getenv("CF_API_TOKEN")
+RAWG_API_KEY = os.getenv("RAWG_API_KEY", "").strip()
 
 if not PINECONE_API_KEY:
     raise RuntimeError("PINECONE_API_KEY is not set")
@@ -70,15 +71,20 @@ CF_EMBED_URL = (
 )
 
 print(f"Cloudflare Workers AI model configured: {CF_MODEL}")
+print(f"RAWG enrichment configured: {bool(RAWG_API_KEY)}")
 
 
 # --------------------------------------------------
-# In-memory TTL Cache
+# In-memory TTL Caches
 # --------------------------------------------------
 
 CACHE_TTL_SECONDS = 600
 CACHE_MAX_SIZE = 100
+RAWG_CACHE_TTL_SECONDS = 86400
+RAWG_CACHE_MAX_SIZE = 300
+
 search_cache: dict[tuple, tuple[float, dict]] = {}
+rawg_cache: dict[str, tuple[float, dict]] = {}
 
 
 def get_cached_result(cache_key: tuple) -> dict | None:
@@ -97,6 +103,24 @@ def set_cached_result(cache_key: tuple, payload: dict) -> None:
         oldest_key = min(search_cache, key=lambda k: search_cache[k][0])
         search_cache.pop(oldest_key, None)
     search_cache[cache_key] = (time.time(), payload)
+
+
+def get_cached_rawg(title_key: str) -> dict | None:
+    entry = rawg_cache.get(title_key)
+    if not entry:
+        return None
+    cached_at, payload = entry
+    if time.time() - cached_at > RAWG_CACHE_TTL_SECONDS:
+        rawg_cache.pop(title_key, None)
+        return None
+    return payload
+
+
+def set_cached_rawg(title_key: str, payload: dict) -> None:
+    if len(rawg_cache) >= RAWG_CACHE_MAX_SIZE:
+        oldest_key = min(rawg_cache, key=lambda k: rawg_cache[k][0])
+        rawg_cache.pop(oldest_key, None)
+    rawg_cache[title_key] = (time.time(), payload)
 
 
 # --------------------------------------------------
@@ -118,6 +142,72 @@ def parse_int(value) -> int | None:
         return None
 
 
+def fetch_rawg_details(title: str) -> dict:
+    empty_details = {
+        "image_url": "",
+        "metacritic": None,
+        "released": "",
+        "platforms": [],
+        "screenshots": [],
+        "esrb_rating": "",
+        "playtime": None,
+    }
+
+    if not RAWG_API_KEY or not title or title == "Unknown":
+        return empty_details
+
+    title_key = title.strip().lower()
+    cached = get_cached_rawg(title_key)
+    if cached is not None:
+        return cached
+
+    try:
+        response = httpx.get(
+            "https://api.rawg.io/api/games",
+            params={
+                "key": RAWG_API_KEY,
+                "search": title,
+                "page_size": 1,
+            },
+            timeout=10.0,
+        )
+        response.raise_for_status()
+        results = response.json().get("results", [])
+
+        if not results:
+            set_cached_rawg(title_key, empty_details)
+            return empty_details
+
+        game = results[0]
+        platforms = [
+            item["platform"]["name"]
+            for item in game.get("platforms") or []
+            if item.get("platform", {}).get("name")
+        ]
+        screenshots = [
+            shot["image"]
+            for shot in game.get("short_screenshots") or []
+            if shot.get("image")
+        ][:4]
+        esrb = game.get("esrb_rating") or {}
+
+        details = {
+            "image_url": game.get("background_image") or "",
+            "metacritic": game.get("metacritic"),
+            "released": game.get("released") or "",
+            "platforms": platforms[:5],
+            "screenshots": screenshots,
+            "esrb_rating": esrb.get("name") or "",
+            "playtime": game.get("playtime") or None,
+        }
+        set_cached_rawg(title_key, details)
+        return details
+
+    except Exception as e:  # noqa: BLE001
+        print(f"RAWG lookup failed for '{title}': {e}")
+        return empty_details
+
+
 # --------------------------------------------------
 # Health endpoint
 # --------------------------------------------------
@@ -129,6 +219,8 @@ def health_check():
         "status": "ok",
         "index": "semantic-search",
         "cache_size": len(search_cache),
+        "rawg_cache_size": len(rawg_cache),
+        "rawg_enabled": bool(RAWG_API_KEY),
     }
 
 
@@ -258,9 +350,13 @@ def search_database(
             reverse=True,
         )
 
+    top_five = matches[:5]
+    for item in top_five:
+        item.update(fetch_rawg_details(item["title"]))
+
     payload = {
         "search_query": clean_query,
-        "top_matches": matches[:5],
+        "top_matches": top_five,
     }
 
     set_cached_result(cache_key, payload)
