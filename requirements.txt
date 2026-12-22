@@ -1,6 +1,5 @@
 fastapi
 uvicorn
-huggingface_hub
+httpx
 pinecone
 python-dotenv
-numpy

@@ -1,9 +1,9 @@
 import os
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from huggingface_hub import InferenceClient
 from pinecone import Pinecone
 
 # --------------------------------------------------
@@ -13,14 +13,17 @@ from pinecone import Pinecone
 load_dotenv()
 
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-HF_TOKEN = os.getenv("HF_TOKEN")
-
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
+CF_API_TOKEN = os.getenv("CF_API_TOKEN")
 
 if not PINECONE_API_KEY:
     raise RuntimeError("PINECONE_API_KEY is not set")
 
-if not HF_TOKEN:
-    raise RuntimeError("HF_TOKEN is not set")
+if not CF_ACCOUNT_ID:
+    raise RuntimeError("CF_ACCOUNT_ID is not set")
+
+if not CF_API_TOKEN:
+    raise RuntimeError("CF_API_TOKEN is not set")
 
 
 # --------------------------------------------------
@@ -28,7 +31,6 @@ if not HF_TOKEN:
 # --------------------------------------------------
 
 app = FastAPI(title="Nexus AI Semantic Search")
-
 
 app.add_middleware(
     CORSMiddleware,
@@ -52,19 +54,16 @@ print("Connected to Pinecone successfully.")
 
 
 # --------------------------------------------------
-# Hugging Face
+# Cloudflare Workers AI
 # --------------------------------------------------
 
-print("Connecting to Hugging Face...")
-
-hf_client = InferenceClient(
-    provider="hf-inference",
-    api_key=HF_TOKEN,
+CF_MODEL = "@cf/baai/bge-small-en-v1.5"
+CF_EMBED_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/"
+    f"{CF_ACCOUNT_ID}/ai/run/{CF_MODEL}"
 )
 
-HF_MODEL = "BAAI/bge-small-en-v1.5"
-
-print(f"Hugging Face model configured: {HF_MODEL}")
+print(f"Cloudflare Workers AI model configured: {CF_MODEL}")
 
 
 # --------------------------------------------------
@@ -86,28 +85,25 @@ def search_database(q: str):
 
         print(f"Generating embedding for: {q}")
 
-        # Generate embedding using Hugging Face
-        embedding = hf_client.feature_extraction(
-            formatted_query,
-            model=HF_MODEL,
+        # Generate embedding using Cloudflare Workers AI
+        response = httpx.post(
+            CF_EMBED_URL,
+            headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
+            json={
+                "text": [formatted_query],
+                "pooling": "cls",
+            },
+            timeout=30.0,
         )
+        response.raise_for_status()
 
-        # Convert numpy array to Python list
-        query_vector = embedding.tolist()
-
-        # Hugging Face may return [[...384 values...]]
-        # Pinecone needs [...]
-        if (
-            isinstance(query_vector, list)
-            and len(query_vector) > 0
-            and isinstance(query_vector[0], list)
-        ):
-            query_vector = query_vector[0]
+        data = response.json()
+        query_vector = data["result"]["data"][0]
 
         print(f"Embedding generated. Dimensions: {len(query_vector)}")
 
     except Exception as e:  # noqa: BLE001
-        print(f"Hugging Face embedding error: {e}")
+        print(f"Cloudflare embedding error: {e}")
 
         raise HTTPException(
             status_code=500, detail="Failed to generate search embedding."
